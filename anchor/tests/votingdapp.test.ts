@@ -1,145 +1,85 @@
-import {
-  Blockhash,
-  createSolanaClient,
-  createTransaction,
-  generateKeyPairSigner,
-  Instruction,
-  isSolanaError,
-  KeyPairSigner,
-  signTransactionMessageWithSigners,
-} from 'gill'
-import {
-  fetchVotingdapp,
-  getCloseInstruction,
-  getDecrementInstruction,
-  getIncrementInstruction,
-  getInitializeInstruction,
-  getSetInstruction,
-} from '../src'
-// @ts-ignore error TS2307 suggest setting `moduleResolution` but this is already configured
-import { loadKeypairSignerFromFile } from 'gill/node'
+import { beforeAll, describe, expect, it } from 'vitest'
+import { BankrunProvider, startAnchor } from "anchor-bankrun";
+import * as anchor from "@coral-xyz/anchor";
+import { Program } from "@coral-xyz/anchor";
+import { PublicKey } from "@solana/web3.js";
+import { Votingdapp } from '../target/types/votingdapp'
 
-const { rpc, sendAndConfirmTransaction } = createSolanaClient({ urlOrMoniker: process.env.ANCHOR_PROVIDER_URL! })
+const IDL = require("../target/idl/votingdapp.json");
 
-describe('votingdapp', () => {
-  let payer: KeyPairSigner
-  let votingdapp: KeyPairSigner
+const votingAddress = new PublicKey("Count3AcZucFDPSFBAeHkQ6AvttieKUkyJ8HiQGhQwe");
+
+describe('Voting', () => {
+  let context;
+  let provider;
+  let votingProgram: Program<Votingdapp>;
 
   beforeAll(async () => {
-    votingdapp = await generateKeyPairSigner()
-    payer = await loadKeypairSignerFromFile(process.env.ANCHOR_WALLET!)
+    context = await startAnchor("", [{ name: 'votingdapp', programId: votingAddress }], []);
+    provider = new BankrunProvider(context);
+    votingProgram = new Program<Votingdapp>(IDL, provider);
   })
 
-  it('Initialize Votingdapp', async () => {
-    // ARRANGE
-    expect.assertions(1)
-    const ix = getInitializeInstruction({ payer: payer, votingdapp: votingdapp })
 
-    // ACT
-    await sendAndConfirm({ ix, payer })
+  it('Initialize Poll', async () => {
+    await votingProgram.methods.initializePoll(
+      new anchor.BN(1),
+      "What is you favorite color",
+      new anchor.BN(1760702766),
+      new anchor.BN(1780702766),
+    ).rpc();
 
-    // ASSER
-    const currentVotingdapp = await fetchVotingdapp(rpc, votingdapp.address)
-    expect(currentVotingdapp.data.count).toEqual(0)
+    const [pollAddress] = PublicKey.findProgramAddressSync(
+      [new anchor.BN(1).toArrayLike(Buffer, 'le', 8)],
+      votingAddress
+    )
+    const poll = await votingProgram.account.poll.fetch(pollAddress);
+    expect(poll.pollId.toNumber()).toBe(1);
+    expect(poll.description).toBe('What is you favorite color');
+    expect(poll.pollStart.toNumber()).toBeLessThan(poll.pollEnd.toNumber());
   })
 
-  it('Increment Votingdapp', async () => {
-    // ARRANGE
-    expect.assertions(1)
-    const ix = getIncrementInstruction({
-      votingdapp: votingdapp.address,
-    })
 
-    // ACT
-    await sendAndConfirm({ ix, payer })
+  it('Initialize Candidate', async () => {
+    await votingProgram.methods.initializeCandidate('green', new anchor.BN(1)).rpc();
+    await votingProgram.methods.initializeCandidate('red', new anchor.BN(1)).rpc();
 
-    // ASSERT
-    const currentCount = await fetchVotingdapp(rpc, votingdapp.address)
-    expect(currentCount.data.count).toEqual(1)
+    const [greenAddress] = PublicKey.findProgramAddressSync(
+      [new anchor.BN(1).toArrayLike(Buffer, 'le', 8), Buffer.from('green')],
+      votingAddress
+    )
+    const greenCandidate = await votingProgram.account.candidate.fetch(greenAddress);
+    expect(greenCandidate.candidateVotes.toNumber()).toBe(0)
+
+    const [redAddress] = PublicKey.findProgramAddressSync(
+      [new anchor.BN(1).toArrayLike(Buffer, 'le', 8), Buffer.from('red')],
+      votingAddress
+    )
+    const redCandidate = await votingProgram.account.candidate.fetch(redAddress);
+    expect(redCandidate.candidateVotes.toNumber()).toBe(0)
+
   })
 
-  it('Increment Votingdapp Again', async () => {
-    // ARRANGE
-    expect.assertions(1)
-    const ix = getIncrementInstruction({ votingdapp: votingdapp.address })
 
-    // ACT
-    await sendAndConfirm({ ix, payer })
+  it('Vote', async () => {
+    await votingProgram.methods.vote('red', new anchor.BN(1)).rpc();
+    await votingProgram.methods.vote('green', new anchor.BN(1)).rpc();
+    await votingProgram.methods.vote('red', new anchor.BN(1)).rpc();
 
-    // ASSERT
-    const currentCount = await fetchVotingdapp(rpc, votingdapp.address)
-    expect(currentCount.data.count).toEqual(2)
-  })
+    const [greenAddress] = PublicKey.findProgramAddressSync(
+      [new anchor.BN(1).toArrayLike(Buffer, 'le', 8), Buffer.from('green')],
+      votingAddress
+    )
+    const greenCandidate = await votingProgram.account.candidate.fetch(greenAddress);
+    expect(greenCandidate.candidateVotes.toNumber()).toBe(1)
 
-  it('Decrement Votingdapp', async () => {
-    // ARRANGE
-    expect.assertions(1)
-    const ix = getDecrementInstruction({
-      votingdapp: votingdapp.address,
-    })
 
-    // ACT
-    await sendAndConfirm({ ix, payer })
+    const [redAddress] = PublicKey.findProgramAddressSync(
+      [new anchor.BN(1).toArrayLike(Buffer, 'le', 8), Buffer.from('red')],
+      votingAddress
+    )
+    const redCandidate = await votingProgram.account.candidate.fetch(redAddress);
+    expect(redCandidate.candidateVotes.toNumber()).toBe(2)
 
-    // ASSERT
-    const currentCount = await fetchVotingdapp(rpc, votingdapp.address)
-    expect(currentCount.data.count).toEqual(1)
-  })
-
-  it('Set votingdapp value', async () => {
-    // ARRANGE
-    expect.assertions(1)
-    const ix = getSetInstruction({ votingdapp: votingdapp.address, value: 42 })
-
-    // ACT
-    await sendAndConfirm({ ix, payer })
-
-    // ASSERT
-    const currentCount = await fetchVotingdapp(rpc, votingdapp.address)
-    expect(currentCount.data.count).toEqual(42)
-  })
-
-  it('Set close the votingdapp account', async () => {
-    // ARRANGE
-    expect.assertions(1)
-    const ix = getCloseInstruction({
-      payer: payer,
-      votingdapp: votingdapp.address,
-    })
-
-    // ACT
-    await sendAndConfirm({ ix, payer })
-
-    // ASSERT
-    try {
-      await fetchVotingdapp(rpc, votingdapp.address)
-    } catch (e) {
-      if (!isSolanaError(e)) {
-        throw new Error(`Unexpected error: ${e}`)
-      }
-      expect(e.message).toEqual(`Account not found at address: ${votingdapp.address}`)
-    }
   })
 })
-
-// Helper function to keep the tests DRY
-let latestBlockhash: Awaited<ReturnType<typeof getLatestBlockhash>> | undefined
-async function getLatestBlockhash(): Promise<Readonly<{ blockhash: Blockhash; lastValidBlockHeight: bigint }>> {
-  if (latestBlockhash) {
-    return latestBlockhash
-  }
-  return await rpc
-    .getLatestBlockhash()
-    .send()
-    .then(({ value }) => value)
-}
-async function sendAndConfirm({ ix, payer }: { ix: Instruction; payer: KeyPairSigner }) {
-  const tx = createTransaction({
-    feePayer: payer,
-    instructions: [ix],
-    version: 'legacy',
-    latestBlockhash: await getLatestBlockhash(),
-  })
-  const signedTransaction = await signTransactionMessageWithSigners(tx)
-  return await sendAndConfirmTransaction(signedTransaction)
-}
